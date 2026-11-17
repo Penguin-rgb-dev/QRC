@@ -1,6 +1,9 @@
 # This file performs a scan over some parameter evaluating the performance metric C (capacity) for Linear Memory 10 and NARMA 10 tasks.
-# For Jij = J_ij / |i-j|^alpha
-
+# You can put the model Hamiltonian of your choice.
+# Changes in the test file:(0) globally RHO_INIT is defined and the function copies that rho = RHO_INIT.copy();
+# (1) adding extract features; (2) taking obs_matrix construction outside of the simulation funciton and correcting o.flatten() to o.conj().flatten(); 
+# (3) adding xx_obs and yy_obs; (4) adding if __name__ == "__main__": ; and (5) output dir and output file etc. 
+# Also changed the Hamiltonian to FullyConnected_TFIM
 
 import resource
 import os
@@ -9,26 +12,26 @@ from joblib import Parallel, delayed
 import numpy as np
 from scipy.linalg import eigh
 from sklearn.linear_model import LinearRegression
-from Models import get_Pauli_X, get_Pauli_Y, get_Pauli_Z, get_XX, get_YY, get_ZZ, J_matrix_alpha, FullyConnected_TFIM 
+from Models import get_Pauli_X, get_Pauli_Y, get_Pauli_Z, get_XX, get_YY, get_ZZ, J_matrix, FullyConnected_TFIM 
 from Density_matrix import trace_1
 
 # ---- 1. Global data generation (linear memory task and NARMA) ---
-n = 10  # delay
+n_delay = 5  # delay
 washout, train, test = 1000, 2000, 2000
-total_steps = washout + train + test + n + 100
+total_steps = washout + train + test + n_delay + 100
 rng_data = np.random.default_rng(seed=42)
 s_raw = rng_data.uniform(0.0, 0.2, total_steps)
 y_raw = np.zeros(total_steps)
 
-for i in range(n, total_steps):
-    y_raw[i] = 0.1 + 1.5 * s_raw[i-n] * s_raw[i-1] + 0.05 * y_raw[i-1] * np.sum(y_raw[i-n:i]) + 0.3 * y_raw[i-1]
+for i in range(n_delay, total_steps):
+    y_raw[i] = 0.1 + 1.5 * s_raw[i-n_delay] * s_raw[i-1] + 0.05 * y_raw[i-1] * np.sum(y_raw[i-n_delay:i]) + 0.3 * y_raw[i-1]
 
 s = s_raw[100:] / 0.2 
 y_NARMA = y_raw[100:]
 total_steps = total_steps - 100
 y_LinMem = np.zeros(total_steps)
-for i in range(n, total_steps):
-    y_LinMem[i] = s[i-n]
+for i in range(n_delay, total_steps):
+    y_LinMem[i] = s[i-n_delay]
 
 s_washout = s[:washout]
 s_train = s[washout:washout+train]
@@ -39,14 +42,14 @@ y_trian_LinMem = y_LinMem[washout:washout+train]
 y_test_LinMem = y_LinMem[washout+train:washout+train+test]
 
 # --- 2. Parameters, readout operators, initial state, and the spin 1D basis ---
-N, J, tau, alpha = 10, 1, 10, 8.0
+N, J, tau = 10, 1, 10
 dims = 2**N
 x_ops = get_Pauli_X(N)
 y_ops = get_Pauli_Y(N)
 z_ops = get_Pauli_Z(N)
 xx_ops = get_XX(N, x_ops)
 yy_ops = get_YY(N, y_ops)
-zz_ops = get_ZZ(N,z_ops)
+zz_ops = get_ZZ(N, z_ops)
 # We flatten observables into (n_obs, dim**2) to use dot products instead of Tr(rho @ O)
 raw_obs = x_ops + y_ops + z_ops + xx_ops + yy_ops + zz_ops
 obs_matrix = np.array([o.conj().flatten() for o in raw_obs])
@@ -55,12 +58,12 @@ obs_matrix = np.array([o.conj().flatten() for o in raw_obs])
 RHO_INIT = np.full((dims,dims), 1/dims, dtype=complex)  
 
 # --- 3. THE SIMULATION FUNCTION ---
-def run_simulation(h_val, seed, N=N,J=J,tau=tau, alpha=alpha):
+def run_simulation(h_val, seed, N=N,J=J,tau=tau):
     # Create a local RNG for this task
     local_rng = np.random.default_rng(seed)
     
     # --- 2.1. MODEL SETUP ---
-    J_ij = J_matrix_alpha(N, -J/2, J/2, alpha, local_rng, use_kac=False)  # Generate J_ij without Kac normalization
+    J_ij = J_matrix(N,-J/2,J/2,local_rng)   
     Hamiltonian = FullyConnected_TFIM(N,J_ij,h_val)   #PUT YOUR MODEL HAMILTONIAN HERE!
     Hamiltonian = Hamiltonian.toarray()
     E, U = eigh(Hamiltonian)
@@ -122,13 +125,13 @@ def run_simulation(h_val, seed, N=N,J=J,tau=tau, alpha=alpha):
 if __name__ == "__main__":
     start_time = time.time()
 
-    h_values = np.logspace(-2, 2, 41)*0.5
+    h_values = np.logspace(-2, 2, 61)*0.5
     #h_values = [0.5e-1]
     n_realizations = 100 #100
     seed_values = range(n_realizations)
 
     n_cpus = int(os.environ.get('SLURM_CPUS_PER_TASK') or os.cpu_count() or 1)
-    print(f"Running in parallel with {n_cpus} CPUs for alpha = {alpha}.")
+    print(f"Running in parallel with {n_cpus} CPUs for n_delay={n_delay}.")
 
     results_flat = Parallel(n_jobs=n_cpus)(
             delayed(run_simulation)(h, seed) 
@@ -157,11 +160,11 @@ if __name__ == "__main__":
     output_dir = "results"
     os.makedirs(output_dir, exist_ok=True)
   
-    output_file = os.path.join(output_dir, f"cvh_alpha_{alpha}.npz")
+    output_file = os.path.join(output_dir, f"cvh_n_{n_delay}.npz")
     np.savez_compressed(
         output_file,
-        n_realizations=n_realizations,
         h_values=h_values,
+        n_realizations=n_realizations,
         # Raw matrix outputs
         c_raw_LinMem=matrix_LinMem,
         c_raw_NARMA=matrix_NARMA,
@@ -174,18 +177,18 @@ if __name__ == "__main__":
         c_std_NARMA=c_std_NARMA,
         c_se_NARMA=c_se_NARMA,
         # Metadata
+        n_delay=n_delay,
         n_spins=N,
         J_val=J,
         tau_val=tau,
-        alpha = alpha, 
-        model="fully connected transverse field ising model; H = sum_ij J_ij X_i X_j + h sum_i Z_i; J_ij = J_ij0/max(|i-j|^alpha, N-|i-j|^alpha) in U(-J_val/2,J_val/2)."
+        model="fully connected transverse field ising model; H = sum_ij J_ij X_i X_j + h sum_i Z_i; J_ij in U(-J_val/2,J_val/2)."
     )
-    print(f"Simulation complete for alpha = {alpha}. Final data saved.")
-  
+    print(f"Simulation complete for n_delay={n_delay}. Final data saved.")
+    
     # Get peak memory usage in kilobytes
     usage = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
 
     # Convert to Megabytes or Gigabytes
-    print(f"--- Resource Usage Report (power law {alpha}) ---")
+    print(f"--- Resource Usage Report ---")
     print(f"Peak Memory Usage: {usage / 1024:.2f} MB")
     print(f"Grid Search Finished in {time.time() - start_time:.2f} seconds.")
