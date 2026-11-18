@@ -16,15 +16,23 @@ from Models import get_Pauli_X, get_Pauli_Y, get_Pauli_Z, get_XX, get_YY, get_ZZ
 from Density_matrix import trace_1
 
 # ---- 1. Global data generation (linear memory task and NARMA) ---
-n_delay = 25  # delay
+n_delay = 35  # delay
 washout, train, test = 1000, 2000, 2000
 total_steps = washout + train + test + n_delay + 100
 rng_data = np.random.default_rng(seed=42)
 s_raw = rng_data.uniform(0.0, 0.2, total_steps)
 y_raw = np.zeros(total_steps)
 
+# Scale beta = 0.5 / n_delay (equivalent to 0.05 at n_delay=10, using np.mean)
+# so the quadratic feedback term does not diverge for n_delay > 20
+beta = 0.5 / n_delay
 for i in range(n_delay, total_steps):
-    y_raw[i] = 0.1 + 1.5 * s_raw[i-n_delay] * s_raw[i-1] + 0.05 * y_raw[i-1] * np.sum(y_raw[i-n_delay:i]) + 0.3 * y_raw[i-1]
+    y_raw[i] = (
+        0.1
+        + 1.5 * s_raw[i - n_delay] * s_raw[i - 1]
+        + beta * y_raw[i - 1] * np.sum(y_raw[i - n_delay : i])
+        + 0.3 * y_raw[i - 1]
+    )
 
 s = s_raw[100:] / 0.2 
 y_NARMA = y_raw[100:]
