@@ -16,7 +16,7 @@ from Models import get_Pauli_X, get_Pauli_Y, get_Pauli_Z, get_XX, get_YY, get_ZZ
 from Density_matrix import trace_1
 
 # ---- 1. Global data generation (linear memory task and NARMA) ---
-n_delay = 35  # delay
+n_delay = 25  # delay
 washout, train, test = 1000, 2000, 2000
 total_steps = washout + train + test + n_delay + 100
 rng_data = np.random.default_rng(seed=42)
@@ -133,7 +133,7 @@ def run_simulation(h_val, seed, N=N,J=J,tau=tau):
 if __name__ == "__main__":
     start_time = time.time()
 
-    h_values = np.logspace(-2, 2, 61)*0.5
+    h_values = np.logspace(-2, 2, 41)*0.5
     #h_values = [0.5e-1]
     n_realizations = 100 #100
     seed_values = range(n_realizations)
