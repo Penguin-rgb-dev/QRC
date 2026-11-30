@@ -1,1 +1,1 @@
-Code that has been or is supposed to be run on the HPC is stored here temporarily to see if any mistakes were made.
+Code that has been or is supposed to be run on the HPC or even this PC is stored here temporarily to keep things systematic.
