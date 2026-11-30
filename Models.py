@@ -34,7 +34,7 @@ def J_matrix_alpha(N, K_min, K_max, alpha, rng, pbcs=True, use_kac=True):
     j_raw = rng.uniform(K_min, K_max, (N, N))
     j_sym = (j_raw + j_raw.T) / 2.0
 
-    idx = np.arange(N)
+    idx = np.arange(N, dtype=np.float64)
     dist = np.abs(idx[:, None] - idx[None, :])
 
     # 1. Apply Periodic Boundary Conditions if requested
