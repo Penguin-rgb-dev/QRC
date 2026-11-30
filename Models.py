@@ -411,7 +411,7 @@ def TFIM_1DNN(N, J, h):
 
     H = sp.csr_matrix((data, (row_indices, col_indices)), shape=(dims, dims))
     
-    return H, J_bonds
+    return H
 
 ## ---- 3. One-dimensional nearest neighbor Heisenberg spin chain  ----
 def Heisenberg_1DNN_general(N, J, h, rng=None):
