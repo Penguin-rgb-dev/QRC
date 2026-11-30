@@ -116,7 +116,7 @@ print("Training Complete.")
 
 # test
 y_pred = np.zeros(test_len)
-input_signal = y_pred[-1]
+input_signal = y_train[-1]
 
 for i in range(test_len - 1):
     rho = evolve(input_map(rho, input_signal, N), phase_mat)
@@ -139,10 +139,10 @@ print(f"nmse: {nmse:.6e}")
 print(f"Prediction Range: [{y_pred.min():.4f}, {y_pred.max():.4f}]")
 
 # Save everything comprehensively
-output_dir = "Data/mg"
+output_dir = "Data/mg/nmse/pred/"
 os.makedirs(output_dir, exist_ok=True)
 
-output_file = os.path.join(output_dir, "mg_nmse.npz")
+output_file = os.path.join(output_dir, f"mg_nmse_tfim_fully_connected_N_{N}.npz")
 np.savez_compressed(
     output_file,
     nmse = nmse,
