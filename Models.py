@@ -42,7 +42,7 @@ def J_matrix_alpha(N, K_min, K_max, alpha, rng, pbcs=True, use_kac=True):
         dist = np.minimum(dist, N - dist)
 
     # 2. Compute Power-Law Decay
-    with np.errstate(divide='ignore'):
+    with np.errstate(divide='ignore', over='ignore'):
         decay = np.where(dist > 0, 1.0 / (dist ** alpha), 0.0)
 
     # 3. Apply Kac Normalization
