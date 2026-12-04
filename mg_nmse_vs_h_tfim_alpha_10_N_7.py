@@ -1,8 +1,13 @@
 # This code evaluates nmse for a range of h_values.
 
 # ---- 0. IMPORTS ----
-import resource
 import os
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["NUMEXPR_NUM_THREADS"] = "1"
+
+import resource
 import time
 from joblib import Parallel, delayed
 import numpy as np
@@ -38,7 +43,7 @@ y_train = y[washout_len : washout_len + train_len]
 y_target = y[washout_len + train_len : washout_len + train_len + test_len]
 
 # --- 2. PARAMETERS, OBSERVABLES, GLOBAL INITIAL STATE, AND REGULARIZATION NOISE ---
-N, J, tau, alpha = 7, 1, 10, 1000.0
+N, J, tau, alpha = 7, 1, 10, 10.0
 dims = 2**N
 x_ops = get_Pauli_X(N)
 y_ops = get_Pauli_Y(N)
@@ -142,20 +147,19 @@ def run_simulation(h_val, seed):
 if __name__ == "__main__":
     start_time = time.time()
 
-    #h_values = np.logspace(-2, 2, 41)*0.5
-    h_values = [0.5e-1]
+    h_values = np.logspace(-2, 2, 41)*0.5
+    #h_values = [0.5e-1]
     n_realizations = 100
     seed_values = range(n_realizations)
 
-    n_cpus = int(os.environ.get('SLURM_CPUS_PER_TASK') or os.cpu_count() or 1)
-    print(f"Running in parallel with {n_cpus} CPUs")
+    n_cpus = min(22, os.cpu_count() or 1)  # Avoid E-core/hyperthread contention
+    print(f"Running in parallel with {n_cpus} CPUs", flush=True)
 
-    results_flat = Parallel(n_jobs=n_cpus)(
-            delayed(run_simulation)(h, seed) 
-            for h in h_values 
-            for seed in seed_values
-        )
-
+    results_flat = Parallel(n_jobs=n_cpus, verbose=10)(
+        delayed(run_simulation)(h, seed)
+        for h in h_values
+        for seed in seed_values
+    )
     # Reshape into (len(h_values), n_realizations)
     results_matrix = np.array(results_flat).reshape(len(h_values), n_realizations)
 
@@ -181,7 +185,7 @@ if __name__ == "__main__":
         tau_val=tau,
         n_realizations=n_realizations,
         alpha_val=alpha,
-        model="long-range transverse field ising model; H = sum_ij J_ij X_i X_j + h sum_i Z_i; J_ij in U(-J_val/2,J_val/2)."
+        model="long-range transverse field ising model (no kac); H = sum_ij J_ij X_i X_j + h sum_i Z_i; J_ij = J_ij_0/min(|i-j|^alpha,(N-|i-j|)^alpha); J_ij_0 in U(-J_val/2,J_val/2)."
     )
     print("Simulation complete. Final data saved.")
     

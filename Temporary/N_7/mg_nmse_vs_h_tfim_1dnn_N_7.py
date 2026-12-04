@@ -1,8 +1,13 @@
 # This code evaluates nmse for a range of h_values.
 
 # ---- 0. IMPORTS ----
-import resource
 import os
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["NUMEXPR_NUM_THREADS"] = "1"
+
+import resource
 import time
 from joblib import Parallel, delayed
 import numpy as np
@@ -147,14 +152,14 @@ if __name__ == "__main__":
     n_realizations = 100
     seed_values = range(n_realizations)
 
-    n_cpus = int(os.environ.get('SLURM_CPUS_PER_TASK') or os.cpu_count() or 1)
-    print(f"Running in parallel with {n_cpus} CPUs")
+    n_cpus = min(22, os.cpu_count() or 1)  # Avoid E-core/hyperthread contention
+    print(f"Running in parallel with {n_cpus} CPUs", flush=True)
 
-    results_flat = Parallel(n_jobs=n_cpus)(
-            delayed(run_simulation)(h, seed) 
-            for h in h_values 
-            for seed in seed_values
-        )
+    results_flat = Parallel(n_jobs=n_cpus, verbose=10)(
+        delayed(run_simulation)(h, seed)
+        for h in h_values
+        for seed in seed_values
+    )
 
     # Reshape into (len(h_values), n_realizations)
     results_matrix = np.array(results_flat).reshape(len(h_values), n_realizations)
