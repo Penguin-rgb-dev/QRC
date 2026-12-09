@@ -26,13 +26,13 @@
 #       long sweeps; use --skip-existing to resume interrupted runs).
 #
 # Usage:
-#   python Temporary/N_7/mg_nmse_vs_h_tfim_fully_connected_N_7_gpu.py
-#   python Temporary/N_7/mg_nmse_vs_h_tfim_fully_connected_N_7_gpu.py --model fully_connected
-#   python Temporary/N_7/mg_nmse_vs_h_tfim_fully_connected_N_7_gpu.py --model 1dnn
-#   python Temporary/N_7/mg_nmse_vs_h_tfim_fully_connected_N_7_gpu.py --model long_range --alpha 0.5 1 2 5 10
-#   python Temporary/N_7/mg_nmse_vs_h_tfim_fully_connected_N_7_gpu.py --model 1dnn long_range --alpha 1 2 --skip-existing
-#   python Temporary/N_7/mg_nmse_vs_h_tfim_fully_connected_N_7_gpu.py --fp64
-#   python Temporary/N_7/mg_nmse_vs_h_tfim_fully_connected_N_7_gpu.py --verify
+#   python Temporary/N_7/mg_nmse_vs_h_tfim_N_7_gpu.py
+#   python Temporary/N_7/mg_nmse_vs_h_tfim_N_7_gpu.py --model fully_connected
+#   python Temporary/N_7/mg_nmse_vs_h_tfim_N_7_gpu.py --model 1dnn
+#   python Temporary/N_7/mg_nmse_vs_h_tfim_N_7_gpu.py --model long_range --alpha 0.5 1 2 5 10
+#   python Temporary/N_7/mg_nmse_vs_h_tfim_N_7_gpu.py --model 1dnn long_range --alpha 1 2 --skip-existing
+#   python Temporary/N_7/mg_nmse_vs_h_tfim_N_7_gpu.py --fp64
+#   python Temporary/N_7/mg_nmse_vs_h_tfim_N_7_gpu.py --verify
 
 import argparse
 import os
