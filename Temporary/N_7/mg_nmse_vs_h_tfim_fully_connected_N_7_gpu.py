@@ -1,26 +1,38 @@
-# GPU-accelerated version of Temporary/N_7/mg_nmse_vs_h_tfim_fully_connected_N_7.py
+# GPU-accelerated Mackey-Glass NMSE vs h scan for TFIM reservoirs:
+#   - fully_connected : All-to-all TFIM (J_ij ~ U(-J/2, J/2))
+#   - 1dnn            : 1D nearest-neighbor TFIM (J_i ~ U(-J/2, J/2))
+#   - long_range      : Power-law long-range TFIM across multiple `alpha` values
+#
 # Target hardware: NVIDIA RTX 4000 Ada (20 GB VRAM) + Intel i9-14900K (24 physical cores)
 #
 # Architecture:
-#   (1) Hamiltonian diagonalization & propagator construction V = exp(-i H tau) run
+#   (1) Shared observables, H_Z diagonal, regularization noise, and open-loop input
+#       density sequences are built ONCE and reused across all models / alpha values.
+#   (2) Hamiltonian diagonalization & propagator construction V = exp(-i H tau) run
 #       on GPU in exact float64 / complex128.
-#   (2) Open-loop washout & training feature extraction run in parallel on GPU batched
+#   (3) Open-loop washout & training feature extraction run in parallel on GPU batched
 #       across (h_val, seed) pairs. Supports mixed precision:
 #         - USE_FP32_EVOLUTION = True  -> complex64/float32 evolution
 #         - USE_FP32_EVOLUTION = False -> full complex128/float64 evolution
-#   (3) Ridge(alpha=1e-4) model training runs on CPU in float64 using scikit-learn
+#   (4) Ridge(alpha=1e-4) model training runs on CPU in float64 using scikit-learn
 #       (parallelized across physical CPU cores via joblib threads).
-#   (4) Closed-loop (autonomous feedback) testing runs step-by-step for test_len steps:
+#   (5) Closed-loop (autonomous feedback) testing runs step-by-step for test_len steps:
 #       at every step t, each reservoir in the batch receives its own previous clipped
 #       prediction on GPU, evolves rho -> V (rho_s(s_t) \otimes Tr_1(rho)) V^H on GPU,
 #       extracts observables on GPU, transfers features to CPU, predicts the next step
 #       using the CPU-trained scikit-learn Ridge model, clips to [0, 1], and feeds the
 #       prediction back into the next step. NMSE is evaluated on CPU.
+#   (6) Saves one .npz file immediately after each model / alpha finishes (safe for
+#       long sweeps; use --skip-existing to resume interrupted runs).
 #
 # Usage:
-#   python Temporary/N_7/mg_nmse_vs_h_tfim_fully_connected_N_7_gpu.py            # Mixed precision (FP32 evol)
-#   python Temporary/N_7/mg_nmse_vs_h_tfim_fully_connected_N_7_gpu.py --fp64     # Full FP64 evolution
-#   python Temporary/N_7/mg_nmse_vs_h_tfim_fully_connected_N_7_gpu.py --verify   # Compare FP32 vs FP64 accuracy
+#   python Temporary/N_7/mg_nmse_vs_h_tfim_fully_connected_N_7_gpu.py
+#   python Temporary/N_7/mg_nmse_vs_h_tfim_fully_connected_N_7_gpu.py --model fully_connected
+#   python Temporary/N_7/mg_nmse_vs_h_tfim_fully_connected_N_7_gpu.py --model 1dnn
+#   python Temporary/N_7/mg_nmse_vs_h_tfim_fully_connected_N_7_gpu.py --model long_range --alpha 0.5 1 2 5 10
+#   python Temporary/N_7/mg_nmse_vs_h_tfim_fully_connected_N_7_gpu.py --model 1dnn long_range --alpha 1 2 --skip-existing
+#   python Temporary/N_7/mg_nmse_vs_h_tfim_fully_connected_N_7_gpu.py --fp64
+#   python Temporary/N_7/mg_nmse_vs_h_tfim_fully_connected_N_7_gpu.py --verify
 
 import argparse
 import os
@@ -46,7 +58,9 @@ from Models import (
     get_YY,
     get_ZZ,
     J_matrix,
+    J_matrix_alpha,
     FullyConnected_TFIM,
+    TFIM_1DNN,
 )
 
 # Avoid nested BLAS oversubscription when running sklearn across threads
@@ -87,8 +101,14 @@ y_train = y[washout_len : washout_len + train_len]
 y_target = y[washout_len + train_len : washout_len + train_len + test_len]
 y_target_ms = float(np.mean(y_target**2))
 
-# ---- 2. Parameters, Readout Observables & Regularization Noise ----
+
+# ---- 2. System Parameters & Default Sweep Configuration ----
 N, J, tau = 7, 1, 10
+DEFAULT_MODELS = ["fully_connected", "1dnn", "long_range"]  # Options: "fully_connected", "1dnn", "long_range"
+DEFAULT_ALPHAS = [0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]  # Used for "long_range"
+DEFAULT_H_VALUES = np.logspace(-2, 2, 41) * 0.5
+DEFAULT_N_REALIZATIONS = 100
+
 dims = 2**N
 sub_dim = 2 ** (N - 1)
 sigma_noise = 1e-5
@@ -136,23 +156,56 @@ def build_input_rho_sequence(s_seq, device, rdtype):
     return rho_s_seq.to(rdtype).contiguous()
 
 
-def precompute_interaction_hamiltonians(num_sites, J_val, seed_values):
-    """
-    Since H(J_ij, h) = H_int(J_ij) + h * H_Z and J_ij depends only on `seed`
-    (not `h_val`), build H_int once per seed and the constant diagonal of H_Z once.
-    """
+def build_hz_diagonal(num_sites):
+    """Computes the constant diagonal of H_Z = sum_i Z_i."""
     states = np.arange(1 << num_sites, dtype=np.int32)
     h_z_diag = np.zeros(1 << num_sites, dtype=np.float64)
     for pos in range(num_sites):
         h_z_diag += 1 - 2 * ((states >> pos) & 1)
+    return h_z_diag
 
+
+def precompute_interaction_hamiltonians(num_sites, J_val, model_type, seed_values, alpha_val=None):
+    """
+    Builds seed-dependent interaction Hamiltonians H_int (with h = 0) once per seed
+    for the requested model_type: 'fully_connected', '1dnn', or 'long_range'.
+    """
     H_int_all = np.empty((len(seed_values), 1 << num_sites, 1 << num_sites), dtype=np.float64)
     for idx, seed in enumerate(seed_values):
         local_rng = np.random.default_rng(seed)
-        J_ij = J_matrix(num_sites, K_min=-J_val / 2, K_max=J_val / 2, rng=local_rng)
-        H_int_all[idx] = FullyConnected_TFIM(num_sites, J_ij, 0.0).toarray()
+        if model_type == "fully_connected":
+            J_ij = J_matrix(num_sites, K_min=-J_val / 2, K_max=J_val / 2, rng=local_rng)
+            H_int_all[idx] = FullyConnected_TFIM(num_sites, J_ij, 0.0).toarray()
+        elif model_type == "1dnn":
+            J_ij = local_rng.uniform(-J_val / 2, J_val / 2, size=num_sites)
+            H_int_all[idx] = TFIM_1DNN(num_sites, J_ij, 0.0).toarray()
+        elif model_type == "long_range":
+            if alpha_val is None:
+                raise ValueError("alpha_val must be provided for model_type='long_range'.")
+            J_ij = J_matrix_alpha(num_sites, -J_val / 2, J_val / 2, alpha_val, local_rng, use_kac=False)
+            H_int_all[idx] = FullyConnected_TFIM(num_sites, J_ij, 0.0).toarray()
+        else:
+            raise ValueError(
+                f"Unknown model_type '{model_type}'. Expected 'fully_connected', '1dnn', or 'long_range'."
+            )
 
-    return H_int_all, h_z_diag
+    if model_type == "fully_connected":
+        model_desc = (
+            "fully connected transverse field ising model; H = sum_ij J_ij X_i X_j + h sum_i Z_i; "
+            "J_ij in U(-J_val/2,J_val/2)."
+        )
+    elif model_type == "1dnn":
+        model_desc = (
+            "1D nearest-neighbor transverse field ising model; H = sum_i J_i X_i X_{i+1} + h sum_i Z_i; "
+            "J_ij in U(-J_val/2,J_val/2)."
+        )
+    else:
+        model_desc = (
+            "long-range transverse field ising model; H = sum_ij J_ij X_i X_j + h sum_i Z_i; "
+            "J_ij = J_ij0/min(|i-j|, N-|i-j|)^alpha in U(-J_val/2,J_val/2)."
+        )
+
+    return H_int_all, model_desc
 
 
 def select_batch_size(total_tasks, n_obs, device, use_fp32, max_batch_size=512, safety_factor=0.60):
@@ -429,6 +482,7 @@ def verify_fp32_vs_fp64(
     noise_matrix,
     device,
     n_cpus,
+    run_label,
     test_h_values=(0.005, 0.05, 0.25, 1.0, 50.0),
     n_test_seeds=5,
 ):
@@ -436,14 +490,15 @@ def verify_fp32_vs_fp64(
     Compares:
       1. FP64 (complex128) vs FP32 (complex64) GPU evolution with CPU sklearn Ridge.
       2. Direct `model.predict(x.reshape(1, -1))` vs vectorized CPU `coef_/intercept_`
-         evaluation on a subset to confirm exact numerical equivalence.
+         evaluation on seed=0 at t=0 to confirm exact numerical equivalence.
     """
+    n_seeds = min(n_test_seeds, H_int_gpu.shape[0])
     print(
-        f"\n=== Verifying FP32 (complex64) vs FP64 (complex128) across "
-        f"{len(test_h_values)} h_values x {n_test_seeds} seeds ==="
+        f"\n=== Verifying [{run_label}] FP32 (complex64) vs FP64 (complex128) across "
+        f"{len(test_h_values)} h_values x {n_seeds} seeds ==="
     )
-    h_batch = [float(h) for h in test_h_values for _ in range(n_test_seeds)]
-    seed_batch = [s_idx for _ in test_h_values for s_idx in range(n_test_seeds)]
+    h_batch = [float(h) for h in test_h_values for _ in range(n_seeds)]
+    seed_batch = [s_idx for _ in test_h_values for s_idx in range(n_seeds)]
 
     outputs = {}
     for mode_name, use_fp32 in [("FP64", False), ("FP32", True)]:
@@ -487,7 +542,7 @@ def verify_fp32_vs_fp64(
             torch.cuda.synchronize()
         t_test_loop = time.time() - t1
 
-        nmse_arr = nmse_batch.reshape(len(test_h_values), n_test_seeds)
+        nmse_arr = nmse_batch.reshape(len(test_h_values), n_seeds)
         outputs[mode_name] = (nmse_arr, X_tr_raw_copy, y_pred_all, t_train_gpu, t_test_loop)
 
         del obs_gpu, rw, rtr, X_tr, models
@@ -509,7 +564,7 @@ def verify_fp32_vs_fp64(
         state_chk, models_chk, obs_gpu_64, y_train[-1], device,
         use_fp32=False, use_sklearn_predict_calls=True,
     )
-    y_pred_vec_seed0 = outputs["FP64"][2][0::n_test_seeds]
+    y_pred_vec_seed0 = outputs["FP64"][2][0::n_seeds]
     del obs_gpu_64, rw_64, rtr_64, X_chk, models_chk
     if device.type == "cuda":
         torch.cuda.empty_cache()
@@ -536,18 +591,68 @@ def verify_fp32_vs_fp64(
         m64, m32 = n64[idx].mean(), n32[idx].mean()
         dx = np.max(
             np.abs(
-                x64[idx * n_test_seeds : (idx + 1) * n_test_seeds]
-                - x32[idx * n_test_seeds : (idx + 1) * n_test_seeds]
+                x64[idx * n_seeds : (idx + 1) * n_seeds]
+                - x32[idx * n_seeds : (idx + 1) * n_seeds]
             )
         )
         print(f"{h_val:8.4f} | {m64:11.6f} {m32:11.6f} {abs(m64 - m32):10.2e} | {dx:10.2e}")
     print("=" * 62 + "\n")
 
 
+def build_run_plan(selected_models, alpha_list):
+    """
+    Expands requested model names and alpha_list into an ordered list of
+    (model_type, alpha_val, model_label) tuples.
+    """
+    if "all" in selected_models:
+        ordered_models = ["fully_connected", "1dnn", "long_range"]
+    else:
+        ordered_models = []
+        for m in selected_models:
+            if m not in ordered_models:
+                ordered_models.append(m)
+
+    run_plan = []
+    for m in ordered_models:
+        if m == "long_range":
+            for a in alpha_list:
+                run_plan.append(("long_range", float(a), f"long_range_alpha_{float(a)}"))
+        else:
+            run_plan.append((m, None, m))
+    return run_plan
+
+
 # ---- 7. MAIN EXECUTION ----
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
-        description="GPU-accelerated Mackey-Glass NMSE vs h scan (Fully Connected TFIM) with CPU scikit-learn Ridge."
+        description=(
+            "GPU-accelerated Mackey-Glass NMSE vs h scan for TFIM models "
+            "(fully_connected, 1dnn, long_range with multiple alphas) with CPU scikit-learn Ridge."
+        )
+    )
+    parser.add_argument(
+        "--model",
+        type=str,
+        nargs="+",
+        choices=["fully_connected", "1dnn", "long_range", "all"],
+        default=DEFAULT_MODELS,
+        help=(
+            "One or more TFIM models to run (default: "
+            f"{' '.join(DEFAULT_MODELS)}). Use 'all' for all three."
+        ),
+    )
+    parser.add_argument(
+        "--alpha",
+        type=float,
+        nargs="+",
+        default=DEFAULT_ALPHAS,
+        help=f"One or more power-law exponents alpha for long_range TFIM (default: {DEFAULT_ALPHAS}).",
+    )
+    parser.add_argument(
+        "--n-realizations",
+        type=int,
+        default=DEFAULT_N_REALIZATIONS,
+        help=f"Number of disorder realizations/seeds per h value (default: {DEFAULT_N_REALIZATIONS}).",
     )
     parser.add_argument(
         "--fp64",
@@ -561,14 +666,19 @@ if __name__ == "__main__":
         help=f"Number of CPU threads for sklearn Ridge training (default: SLURM_CPUS_PER_TASK or {DEFAULT_PHYSICAL_CPUS}).",
     )
     parser.add_argument(
+        "--skip-existing",
+        action="store_true",
+        help="Skip any model/alpha whose output .npz file already exists.",
+    )
+    parser.add_argument(
         "--verify",
         action="store_true",
-        help="Run a quick FP32 vs FP64 accuracy & speedup verification and exit.",
+        help="Run a quick FP32 vs FP64 accuracy & speedup verification for the selected model(s) and exit.",
     )
     args = parser.parse_args()
 
     use_fp32 = USE_FP32_EVOLUTION and (not args.fp64)
-    start_time = time.time()
+    overall_start_time = time.time()
 
     print(f"Dataset normalized. y_min = {np.min(y):.4f}, y_max = {np.max(y):.4f}")
 
@@ -579,9 +689,11 @@ if __name__ == "__main__":
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using compute device for reservoir dynamics: {device}")
 
-    h_values = np.logspace(-2, 2, 41) * 0.5
-    n_realizations = 100
+    h_values = DEFAULT_H_VALUES
+    n_realizations = args.n_realizations
     seed_values = list(range(n_realizations))
+    alpha_list = [float(a) for a in args.alpha]
+    run_plan = build_run_plan(args.model, alpha_list)
 
     # Cap default CPU threads to physical cores (22 on i9-14900K) unless overridden
     if args.n_cpus is not None:
@@ -592,34 +704,42 @@ if __name__ == "__main__":
         n_cpus = min(DEFAULT_PHYSICAL_CPUS, os.cpu_count() or 1)
 
     print(
-        f"Running Mackey-Glass NMSE (Fully Connected TFIM, N = {N}) | "
-        f"{len(h_values)} h_values x {n_realizations} seeds = {len(h_values) * n_realizations} runs | "
+        f"Running Mackey-Glass NMSE sweep (N = {N}, tau = {tau}) | "
+        f"{len(run_plan)} configuration(s): {[lbl for _, _, lbl in run_plan]}\n"
+        f"Grid per config: {len(h_values)} h_values x {n_realizations} seeds = {len(h_values) * n_realizations} runs | "
         f"CPU threads for sklearn: {n_cpus}"
     )
 
-    # Precompute observables, global regularization noise, and seed-dependent interaction Hamiltonians
+    # Precompute shared observables, regularization noise, and H_Z diagonal ONCE
     t0 = time.time()
     obs_interleaved_np = build_interleaved_obs_matrix(N)
     n_obs = obs_interleaved_np.shape[1]
     NOISE = rng_data.uniform(-sigma_noise, sigma_noise, [len(s_train_np), n_obs])
 
-    H_int_all_np, h_z_diag_np = precompute_interaction_hamiltonians(N, J, seed_values)
-    H_int_gpu = torch.tensor(H_int_all_np, device=device, dtype=torch.float64).contiguous()
+    h_z_diag_np = build_hz_diagonal(N)
     h_z_diag_gpu = torch.tensor(h_z_diag_np, device=device, dtype=torch.float64).contiguous()
     diag_idx_gpu = torch.arange(dims, device=device, dtype=torch.long)
-    del H_int_all_np
-    print(f"Setup & Hamiltonian precomputation finished in {time.time() - t0:.2f} s.")
 
     if args.verify:
-        verify_fp32_vs_fp64(
-            H_int_gpu=H_int_gpu,
-            h_z_diag_gpu=h_z_diag_gpu,
-            diag_idx_gpu=diag_idx_gpu,
-            obs_interleaved_np=obs_interleaved_np,
-            noise_matrix=NOISE,
-            device=device,
-            n_cpus=n_cpus,
-        )
+        for model_type, alpha_val, model_label in run_plan:
+            H_int_all_np, _ = precompute_interaction_hamiltonians(
+                N, J, model_type, seed_values[:5], alpha_val=alpha_val
+            )
+            H_int_gpu = torch.tensor(H_int_all_np, device=device, dtype=torch.float64).contiguous()
+            del H_int_all_np
+            verify_fp32_vs_fp64(
+                H_int_gpu=H_int_gpu,
+                h_z_diag_gpu=h_z_diag_gpu,
+                diag_idx_gpu=diag_idx_gpu,
+                obs_interleaved_np=obs_interleaved_np,
+                noise_matrix=NOISE,
+                device=device,
+                n_cpus=n_cpus,
+                run_label=model_label,
+            )
+            del H_int_gpu
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
         sys.exit(0)
 
     evol_rdtype = torch.float32 if use_fp32 else torch.float64
@@ -628,6 +748,7 @@ if __name__ == "__main__":
 
     rho_s_washout = build_input_rho_sequence(s_washout_np, device, evol_rdtype)
     rho_s_train = build_input_rho_sequence(s_train_np, device, evol_rdtype)
+    print(f"Shared observable, noise & input setup finished in {time.time() - t0:.2f} s.")
 
     # Flatten all (h_idx, seed_idx) tasks so GPU batches span across both seeds AND h_values
     tasks = [
@@ -636,108 +757,136 @@ if __name__ == "__main__":
         for s_idx in range(n_realizations)
     ]
     total_tasks = len(tasks)
-    batch_size = select_batch_size(total_tasks, n_obs, device, use_fp32=use_fp32, max_batch_size=512)
 
-    results_matrix = np.zeros((len(h_values), n_realizations), dtype=np.float64)
+    output_dir = "Data/mg/nmse"
+    os.makedirs(output_dir, exist_ok=True)
+    prec_suffix = "fp32" if use_fp32 else "fp64"
+    ddof = 1 if n_realizations > 1 else 0
 
-    gpu_train_time_total = 0.0
-    cpu_fit_time_total = 0.0
-    closed_loop_time_total = 0.0
+    for run_idx, (model_type, alpha_val, model_label) in enumerate(run_plan, start=1):
+        output_file = os.path.join(output_dir, f"mg_nmse_vs_h_tfim_{model_label}_N_{N}_gpu_{prec_suffix}.npz")
 
-    for b_start in range(0, total_tasks, batch_size):
-        batch = tasks[b_start : b_start + batch_size]
-        h_batch_vals = [item[2] for item in batch]
-        seed_batch_indices = [item[1] for item in batch]
+        if args.skip_existing and os.path.exists(output_file):
+            print(f"\n[{run_idx}/{len(run_plan)}] Skipping {model_label} (already exists: {output_file})")
+            continue
 
-        # Step 1: GPU open-loop washout + training feature extraction
-        t_tr = time.time()
-        X_train_batch, gpu_state = run_washout_and_train_gpu(
-            H_int_gpu=H_int_gpu,
-            h_z_diag_gpu=h_z_diag_gpu,
-            diag_idx_gpu=diag_idx_gpu,
-            obs_interleaved_gpu=obs_interleaved_gpu,
-            rho_s_washout=rho_s_washout,
-            rho_s_train=rho_s_train,
-            h_batch_vals=h_batch_vals,
-            seed_batch_indices=seed_batch_indices,
-            tau_val=tau,
-            device=device,
-            use_fp32=use_fp32,
+        run_start_time = time.time()
+        print(f"\n================ [{run_idx}/{len(run_plan)}] Starting MG NMSE scan for {model_label} ================")
+
+        t_ham = time.time()
+        H_int_all_np, model_desc = precompute_interaction_hamiltonians(
+            N, J, model_type, seed_values, alpha_val=alpha_val
         )
-        if device.type == "cuda":
-            torch.cuda.synchronize()
-        dt_tr = time.time() - t_tr
-        gpu_train_time_total += dt_tr
+        H_int_gpu = torch.tensor(H_int_all_np, device=device, dtype=torch.float64).contiguous()
+        del H_int_all_np
+        print(f"[{model_label}] Hamiltonian precomputation finished in {time.time() - t_ham:.2f} s.")
 
-        # Step 2: CPU scikit-learn Ridge(alpha=1e-4) training
-        t_fit = time.time()
-        models = fit_ridge_batch_cpu(X_train_batch, NOISE, n_cpus)
-        dt_fit = time.time() - t_fit
-        cpu_fit_time_total += dt_fit
-        del X_train_batch
+        batch_size = select_batch_size(total_tasks, n_obs, device, use_fp32=use_fp32, max_batch_size=512)
+        results_matrix = np.zeros((len(h_values), n_realizations), dtype=np.float64)
 
-        # Step 3: Closed-loop autonomous testing (GPU evolution/readout + CPU prediction & NMSE)
-        t_cl = time.time()
-        nmse_batch, _ = run_closed_loop_test_gpu_cpu(
-            gpu_state=gpu_state,
-            models=models,
-            obs_interleaved_gpu=obs_interleaved_gpu,
-            y_init=y_train[-1],
-            device=device,
-            use_fp32=use_fp32,
-        )
-        if device.type == "cuda":
-            torch.cuda.synchronize()
-        dt_cl = time.time() - t_cl
-        closed_loop_time_total += dt_cl
+        gpu_train_time_total = 0.0
+        cpu_fit_time_total = 0.0
+        closed_loop_time_total = 0.0
 
-        for (h_idx, s_idx, h_val), nmse_val in zip(batch, nmse_batch):
-            results_matrix[h_idx, s_idx] = nmse_val
-            if s_idx == 0:
-                print(f"h = {h_val:.4f}, seed = {s_idx}, NMSE = {nmse_val:.6f}", flush=True)
+        for b_start in range(0, total_tasks, batch_size):
+            batch = tasks[b_start : b_start + batch_size]
+            h_batch_vals = [item[2] for item in batch]
+            seed_batch_indices = [item[1] for item in batch]
 
-        del models, gpu_state
+            # Step 1: GPU open-loop washout + training feature extraction
+            t_tr = time.time()
+            X_train_batch, gpu_state = run_washout_and_train_gpu(
+                H_int_gpu=H_int_gpu,
+                h_z_diag_gpu=h_z_diag_gpu,
+                diag_idx_gpu=diag_idx_gpu,
+                obs_interleaved_gpu=obs_interleaved_gpu,
+                rho_s_washout=rho_s_washout,
+                rho_s_train=rho_s_train,
+                h_batch_vals=h_batch_vals,
+                seed_batch_indices=seed_batch_indices,
+                tau_val=tau,
+                device=device,
+                use_fp32=use_fp32,
+            )
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            dt_tr = time.time() - t_tr
+            gpu_train_time_total += dt_tr
+
+            # Step 2: CPU scikit-learn Ridge(alpha=1e-4) training
+            t_fit = time.time()
+            models = fit_ridge_batch_cpu(X_train_batch, NOISE, n_cpus)
+            dt_fit = time.time() - t_fit
+            cpu_fit_time_total += dt_fit
+            del X_train_batch
+
+            # Step 3: Closed-loop autonomous testing (GPU evolution/readout + CPU prediction & NMSE)
+            t_cl = time.time()
+            nmse_batch, _ = run_closed_loop_test_gpu_cpu(
+                gpu_state=gpu_state,
+                models=models,
+                obs_interleaved_gpu=obs_interleaved_gpu,
+                y_init=y_train[-1],
+                device=device,
+                use_fp32=use_fp32,
+            )
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            dt_cl = time.time() - t_cl
+            closed_loop_time_total += dt_cl
+
+            for (h_idx, s_idx, h_val), nmse_val in zip(batch, nmse_batch):
+                results_matrix[h_idx, s_idx] = nmse_val
+                if s_idx == 0:
+                    print(f"[{model_label}] h = {h_val:.4f}, seed = {s_idx}, NMSE = {nmse_val:.6f}", flush=True)
+
+            del models, gpu_state
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+
+            done = b_start + len(batch)
+            print(
+                f"[{model_label}] Progress: {done}/{total_tasks} ({100.0 * done / total_tasks:.1f}%) | "
+                f"GPU train: {dt_tr:.2f}s | CPU Ridge fit: {dt_fit:.2f}s | Closed-loop test: {dt_cl:.2f}s",
+                flush=True,
+            )
+
+        del H_int_gpu
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
-        done = b_start + len(batch)
-        print(
-            f"Progress: {done}/{total_tasks} ({100.0 * done / total_tasks:.1f}%) | "
-            f"GPU train: {dt_tr:.2f}s | CPU Ridge fit: {dt_fit:.2f}s | Closed-loop test: {dt_cl:.2f}s",
-            flush=True,
+        mean = np.mean(results_matrix, axis=1)
+        std = np.std(results_matrix, axis=1)
+        se = np.std(results_matrix, axis=1, ddof=ddof) / np.sqrt(n_realizations)
+
+        save_kwargs = dict(
+            h_values=h_values,
+            raw_data=results_matrix,
+            mean=mean,
+            std=std,
+            se=se,
+            # Metadata
+            n_spins=N,
+            J_val=J,
+            tau_val=tau,
+            n_realizations=n_realizations,
+            model_type=model_type,
+            evolution_precision=prec_suffix,
+            model=model_desc,
         )
+        if model_type == "long_range":
+            save_kwargs["alpha"] = alpha_val
 
-    mean = np.mean(results_matrix, axis=1)
-    std = np.std(results_matrix, axis=1)
-    se = np.std(results_matrix, axis=1, ddof=1) / np.sqrt(n_realizations)
-
-    # Save everything comprehensively (same schema as original script)
-    output_dir = "Data/mg/nmse"
-    os.makedirs(output_dir, exist_ok=True)
-
-    prec_suffix = "fp32" if use_fp32 else "fp64"
-    output_file = os.path.join(output_dir, f"mg_nmse_vs_h_tfim_fully_connected_N_{N}_gpu_{prec_suffix}.npz")
-    np.savez_compressed(
-        output_file,
-        h_values=h_values,
-        raw_data=results_matrix,
-        mean=mean,
-        std=std,
-        se=se,
-        # Metadata
-        n_spins=N,
-        J_val=J,
-        tau_val=tau,
-        n_realizations=n_realizations,
-        evolution_precision=prec_suffix,
-        model="fully connected transverse field ising model; H = sum_ij J_ij X_i X_j + h sum_i Z_i; J_ij in U(-J_val/2,J_val/2).",
-    )
-    print(f"Simulation complete. Final data saved to {output_file}.")
+        np.savez_compressed(output_file, **save_kwargs)
+        print(f"Simulation complete for {model_label}. Final data saved to {output_file}.")
+        print(f"--- Resource Usage Report ({model_label}, GPU {prec_suffix} + sklearn) ---")
+        print(f"Total GPU Washout+Train Time: {gpu_train_time_total:.2f} seconds")
+        print(f"Total CPU sklearn Ridge Fit Time: {cpu_fit_time_total:.2f} seconds")
+        print(f"Total Closed-Loop Test Time (GPU evol + CPU pred): {closed_loop_time_total:.2f} seconds")
+        print(f"Scan for {model_label} Finished in {time.time() - run_start_time:.2f} seconds.")
 
     usage = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    print(f"--- Resource Usage Report (MG NMSE, Fully Connected TFIM, GPU {prec_suffix} + sklearn) ---")
-    print(f"Peak CPU RAM Usage: {usage / 1024:.2f} MB")
-    print(f"Total GPU Washout+Train Time: {gpu_train_time_total:.2f} seconds")
-    print(f"Total CPU sklearn Ridge Fit Time: {cpu_fit_time_total:.2f} seconds")
-    print(f"Total Closed-Loop Test Time (GPU evol + CPU pred): {closed_loop_time_total:.2f} seconds")
-    print(f"Grid Search Finished in {time.time() - start_time:.2f} seconds.")
+    print(
+        f"\nAll {len(run_plan)} configuration(s) complete! "
+        f"Peak CPU RAM: {usage / 1024:.2f} MB | Total Wall Time: {time.time() - overall_start_time:.2f} s."
+    )
