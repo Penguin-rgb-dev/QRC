@@ -8,5 +8,5 @@ See running jobs: qstat
 	qstat -n
 Status of all the nodes: pbsnodes -aSj
 To get the error output: > <file_name>.out 2>&1
-To download/copy file from HPC to PC: scp -r divesh@172.27.4.2:/home/divesh/QRC/<filename>.txt
-To Send to HPC (go to the folder containing file): scp <filename> divesh@172.27.4.2:/home/divesh/QRC/
+To download/copy file from HPC to PC: scp divesh@172.27.4.2:/home/divesh/QRC/<filename>.txt .
+To Send to HPC (go to the folder containing file): scp <filename> divesh@172.27.4.2:/home/divesh/QRC/.
